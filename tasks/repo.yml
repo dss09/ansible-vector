@@ -15,14 +15,21 @@
 - name: Configure repository and Repository key on Debian
   when: ansible_os_family == "Debian"
   block:
-    - name: Ensure apt-transport-https curl and gnupg are installed
+    - name: Check for an existing repository keyring
+      ansible.builtin.stat:
+        path: /usr/share/keyrings/datadog-archive-keyring.gpg
+      register: vector_apt_keyring
+
+    - name: Install APT repository dependencies
       ansible.builtin.apt:
         name:
           - apt-transport-https
+          - ca-certificates
           - curl
           - gnupg
         state: present
-        update_cache: true
+        # An existing repository may already require the rotated key.
+        update_cache: "{{ not vector_apt_keyring.stat.exists }}"
 
     - name: Create key file /usr/share/keyrings/datadog-archive-keyring.gpg
       ansible.builtin.file:
@@ -31,13 +38,16 @@
         owner: root
         group: root
         state: touch
+        access_time: preserve
+        modification_time: preserve
 
-    - name: Download key and put them into key file
+    - name: Import the configured repository keys
       ansible.builtin.shell: |
         set -o pipefail
-        curl {{ item }} | gpg --no-default-keyring --keyring /usr/share/keyrings/datadog-archive-keyring.gpg --import --batch
+        curl -fsSL {{ item | quote }} | gpg --batch --status-fd 1 --no-default-keyring \
+          --keyring /usr/share/keyrings/datadog-archive-keyring.gpg --import
       register: download_repo_key
-      changed_when: true
+      changed_when: download_repo_key.stdout is search('IMPORT_OK [1-9]')
       failed_when: download_repo_key.rc != 0
       args:
         executable: /bin/bash
@@ -48,6 +58,11 @@
         repo: "{{ vector_repo[ansible_os_family] }}"
         state: present
         filename: vector
+        update_cache: false
+
+    - name: Refresh APT indexes with the configured repository keys
+      ansible.builtin.apt:
+        update_cache: true
 
 - name: Add vector repository for RedHat based distributions
   when: ansible_os_family == "RedHat"
