@@ -5,6 +5,12 @@ It translates the YAML configuration to TOML, so any configuration is possible.
 
 Currently only amd64, aarch64, and armv7l packages are supported.
 
+On a Debian host with the Vector repository already enabled, the role imports
+keys before refreshing APT. If the host lacks `curl` or `gpg` and its cached
+package indexes cannot provide them, the role uses `gpg` on the Ansible
+controller to update a private copy of the keyring. Key URLs are fetched from
+the managed host so internal mirrors can be used.
+
 ## Variables
 
 | Variable                 | Required | Default                 | Description
