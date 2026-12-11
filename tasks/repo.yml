@@ -14,40 +14,106 @@
 
 - name: Configure repository and Repository key on Debian
   when: ansible_os_family == "Debian"
+  vars:
+    vector_apt_dependencies:
+      - apt-transport-https
+      - ca-certificates
+      - curl
+      - gnupg
+    vector_apt_keyring_path: /usr/share/keyrings/datadog-archive-keyring.gpg
+    vector_apt_repo_configured: >-
+      {{ vector_apt_source.stdout_lines | intersect(vector_apt_sources.stdout_lines) | length > 0 }}
   block:
-    - name: Ensure apt-transport-https curl and gnupg are installed
-      ansible.builtin.apt:
-        name:
-          - apt-transport-https
-          - curl
-          - gnupg
-        state: present
-        update_cache: true
+    - name: Check whether HTTPS repository keys can already be imported
+      ansible.builtin.shell: >-
+        command -v curl && command -v gpg &&
+        test -s /etc/ssl/certs/ca-certificates.crt && test -x /usr/lib/apt/methods/https
+      register: vector_apt_key_tools
+      changed_when: false
+      failed_when: false
+      check_mode: false
 
     - name: Create key file /usr/share/keyrings/datadog-archive-keyring.gpg
       ansible.builtin.file:
-        path: /usr/share/keyrings/datadog-archive-keyring.gpg
+        path: "{{ vector_apt_keyring_path }}"
         mode: "0644"
         owner: root
         group: root
         state: touch
+        access_time: preserve
+        modification_time: preserve
 
-    - name: Download key and put them into key file
+    - name: Bootstrap missing repository tools
+      when: vector_apt_key_tools.rc != 0
+      block:
+        # The apt module does not expose indextargets.
+        - name: List active APT release URLs without refreshing indexes  # noqa: command-instead-of-module
+          ansible.builtin.command: apt-get indextargets --no-release-info --format $(BASE_URI)
+          register: vector_apt_sources
+          changed_when: false
+          check_mode: false
+
+        - name: Resolve the requested repository's release URL with APT
+          ansible.builtin.shell: |
+            set -eu
+            config_dir=$(mktemp -d)
+            trap 'rm -rf "$config_dir"' EXIT
+            mkdir "$config_dir/sources.list.d"
+            cat > "$config_dir/sources.list"
+            apt-get -o Dir::Etc="$config_dir" indextargets --no-release-info --format '$(BASE_URI)'
+          args:
+            stdin: "{{ vector_repo.Debian }}"
+          register: vector_apt_source
+          changed_when: false
+          check_mode: false
+
+        - name: Install dependencies before adding a new repository
+          ansible.builtin.apt:
+            name: "{{ vector_apt_dependencies }}"
+            update_cache: true
+          when: not vector_apt_repo_configured
+
+        - name: Bootstrap an enrolled host without refreshing its indexes
+          when:
+            - vector_apt_repo_configured
+            - not ansible_check_mode
+          block:
+            - name: Install missing tools from cached package indexes
+              ansible.builtin.command:
+                argv: "{{ ['apt-get', '--assume-yes', '--no-remove', 'install'] + vector_apt_dependencies }}"
+              environment:
+                DEBIAN_FRONTEND: noninteractive
+              register: vector_apt_cached_tools
+              changed_when: true
+          rescue:
+            - name: Import the keys before refreshing unavailable or stale indexes
+              ansible.builtin.include_tasks: bootstrap_apt_keyring.yml
+
+    - name: Import the configured repository keys
       ansible.builtin.shell: |
         set -o pipefail
-        curl {{ item }} | gpg --no-default-keyring --keyring /usr/share/keyrings/datadog-archive-keyring.gpg --import --batch
+        curl -fsSL {{ item | quote }} | gpg --batch --status-fd 1 --no-default-keyring \
+          --keyring {{ vector_apt_keyring_path | quote }} --import
       register: download_repo_key
-      changed_when: true
+      changed_when: download_repo_key.stdout is search('IMPORT_OK [1-9]')
       failed_when: download_repo_key.rc != 0
       args:
         executable: /bin/bash
       loop: "{{ vector_repo_key[ansible_os_family] }}"
+      when: (vector_apt_cached_tools | default({})) is not failed
 
     - name: Add vector repository
       ansible.builtin.apt_repository:
         repo: "{{ vector_repo[ansible_os_family] }}"
         state: present
         filename: vector
+        update_cache: true
+      register: vector_apt_repository
+
+    - name: Ensure dependencies are installed and refresh unchanged repositories
+      ansible.builtin.apt:
+        name: "{{ vector_apt_dependencies }}"
+        update_cache: "{{ not vector_apt_repository.changed }}"
 
 - name: Add vector repository for RedHat based distributions
   when: ansible_os_family == "RedHat"

@@ -1,0 +1,69 @@
+---
+# The configured repository needs the new key even to bootstrap GnuPG.
+# Download through the managed host so private mirrors remain accessible.
+- name: Create a private directory for GnuPG on the controller
+  ansible.builtin.tempfile:
+    state: directory
+  delegate_to: localhost
+  become: false
+  register: vector_local_key_dir
+
+- name: Merge the configured keys with the existing keyring
+  block:
+    - name: Create a private download directory on the managed host
+      ansible.builtin.tempfile:
+        state: directory
+      register: vector_remote_key_dir
+
+    - name: Download repository keys on the managed host
+      ansible.builtin.get_url:
+        url: "{{ item }}"
+        dest: "{{ vector_remote_key_dir.path }}/key-{{ key_index }}"
+        mode: "0600"
+      loop: "{{ vector_repo_key.Debian }}"
+      loop_control:
+        index_var: key_index
+      register: vector_key_files
+
+    - name: Copy the existing keyring and downloaded keys to the controller
+      ansible.builtin.fetch:
+        src: "{{ item }}"
+        dest: "{{ vector_local_key_dir.path }}/"
+        flat: true
+      loop: "{{ [vector_apt_keyring_path] + (vector_key_files.results | map(attribute='dest') | list) }}"
+
+    - name: Import the downloaded keys into the private keyring copy
+      ansible.builtin.command:
+        argv:
+          - gpg
+          - --homedir
+          - "{{ vector_local_key_dir.path }}"
+          - --batch
+          - --no-default-keyring
+          - --keyring
+          - "{{ vector_local_key_dir.path }}/{{ vector_apt_keyring_path | basename }}"
+          - --import
+          - "{{ vector_local_key_dir.path }}/{{ item | basename }}"
+      changed_when: false
+      delegate_to: localhost
+      become: false
+      loop: "{{ vector_key_files.results | map(attribute='dest') | list }}"
+
+    - name: Install the merged keyring before APT refreshes the repository
+      ansible.builtin.copy:
+        src: "{{ vector_local_key_dir.path }}/{{ vector_apt_keyring_path | basename }}"
+        dest: "{{ vector_apt_keyring_path }}"
+        mode: "0644"
+  always:
+    - name: Remove the private directory on the controller
+      ansible.builtin.file:
+        path: "{{ vector_local_key_dir.path }}"
+        state: absent
+      delegate_to: localhost
+      become: false
+
+    - name: Remove downloaded key files from the managed host
+      ansible.builtin.file:
+        path: "{{ vector_remote_key_dir.path }}"
+        state: absent
+      when: vector_remote_key_dir.path is defined
